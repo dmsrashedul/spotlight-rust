@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = ["crates/common", "crates/app", "crates/svc"]
+
+# Working codename only (spotlight-rust). Rashed picks the final name;
+# renaming = package/bin names + APP_NAME constants + folder name.
+# Architecture: GEMINI-ARCHITECTURE.md (Gemini's plan, followed as-is).
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
