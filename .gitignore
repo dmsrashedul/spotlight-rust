@@ -1,0 +1,10 @@
+/target/
+dist/
+*.exe
+*.msi
+*.log
+*.idx
+*.tmp
+crates/app/assets/*.ico
+crates/app/assets/*.png
+crates/app/assets/*.rgba

@@ -1,0 +1,24 @@
+[package]
+name = "spotlight-common"
+version = "0.1.7"
+edition = "2021"
+description = "Arena index, matcher, ranking, cache, USN parse, IPC (Gemini architecture section C/D/G)"
+license = "MIT"
+
+[lib]
+name = "spotlight_common"
+path = "src/lib.rs"
+
+[dependencies]
+crc32fast = "1"
+memchr = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Threading",
+] }

@@ -1,0 +1,25 @@
+[package]
+name = "spotlight-svc"
+version = "0.1.7"
+edition = "2021"
+description = "Optional LocalSystem service: NTFS USN enum + journal deltas over named pipe (Gemini architecture A/B)"
+license = "MIT"
+
+[[bin]]
+name = "spotlight-svc"
+path = "src/main.rs"
+
+[dependencies]
+spotlight-common = { path = "../common" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Pipes",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+] }
