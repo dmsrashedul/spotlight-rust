@@ -10,12 +10,14 @@ use spotlight_common::icons::{
     category_for, extension_of, icon_invalidate_allowed, is_thumbnail_ext, render_tile,
     tile_master_px, IconCategory,
 };
+use spotlight_common::diag;
 use spotlight_common::{
-    blink_interval_ms, caret_geometry, caret_height_logical, parse_path_query, AppMeta,
-    InputState, KIND_APP, KIND_DIR, KIND_FILE, KIND_SHORTCUT, KIND_WEB,
+    blink_interval_ms, caret_geometry, caret_height_logical, parse_launch_mode, parse_path_query,
+    AppMeta, InputState, LaunchMode, VisibilityGate, KIND_APP, KIND_DIR, KIND_FILE,
+    KIND_SHORTCUT, KIND_WEB,
 };
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
@@ -58,7 +60,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCaretBlinkTime, GetClientRect, GetCursorPos,
     GetMessageW, KillTimer, LoadCursorW, LoadIconW, LoadImageW, SetCursor, IMAGE_ICON,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowPos,
+    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
+    SetTimer, SetWindowPos,
     ShowWindow, TrackPopupMenu, TranslateMessage, HCURSOR, HICON, IDC_ARROW, IDC_IBEAM,
     IDI_APPLICATION, MENU_ITEM_FLAGS, MSG, SET_WINDOW_POS_FLAGS, SW_HIDE, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOW_EX_STYLE,
     WINDOW_STYLE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_APP, WM_CHAR, WM_COMMAND, WM_DESTROY,
@@ -89,7 +92,7 @@ struct UiState {
     query: String,
     rows: Vec<Row>,
     sel: usize,
-    visible: bool,
+    gate: VisibilityGate,
     shown_tick: u64,
     hotkey_label: String,
     search_ms: Option<f64>,
@@ -115,6 +118,9 @@ thread_local! {
 static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
 static QUERY_TX: OnceLock<crossbeam_channel::Sender<(u64, String)>> = OnceLock::new();
 static GEN: AtomicU64 = AtomicU64::new(0);
+/// Explorer-restart broadcast (TaskbarCreated): re-add tray icon only,
+/// never show the window (Gemini fix-8).
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static RESULTS: Mutex<Option<(u64, Vec<Row>, f64)>> = Mutex::new(None);
 
 fn wide(s: &str) -> Vec<u16> {
@@ -208,8 +214,31 @@ fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
 }
 
 pub fn run() {
+    // Gemini fix-8: logon autostart launches with --hidden and must
+    // stay in the tray; manual launch / --show shows the search box.
+    // Smoke/screenshot env still shows so verification keeps working.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mode = parse_launch_mode(args.iter().map(|a| a.as_str()));
+    let smoke = std::env::var_os("SPOTLIGHT_SMOKE").is_some()
+        || std::env::var_os("SPOTLIGHT_QUERY").is_some();
+    let start_visible = mode.start_visible() || smoke;
+    diag::log_line(
+        "START",
+        &format!(
+            "mode={} start_visible={} smoke={} version={}",
+            mode.tag(),
+            start_visible,
+            smoke,
+            env!("CARGO_PKG_VERSION")
+        ),
+    );
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let taskbar_created = wide("TaskbarCreated");
+        TASKBAR_CREATED.store(
+            RegisterWindowMessageW(PCWSTR(taskbar_created.as_ptr())),
+            Ordering::SeqCst,
+        );
     }
     // Single instance (Gemini E): mutex + named event to focus existing.
     let mutex_name = wide(r"Local\SpotlightRS-UI");
@@ -217,10 +246,17 @@ pub fn run() {
     unsafe {
         let _mutex = CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr()));
         if GetLastError().0 == 183 {
-            // ERROR_ALREADY_EXISTS: tell the first instance to show, exit.
-            if let Ok(ev) = CreateEventW(None, false, false, PCWSTR(event_name.as_ptr())) {
-                let _ = SetEvent(ev);
-                let _ = CloseHandle(ev);
+            // ERROR_ALREADY_EXISTS: a manual/--show second launch tells
+            // the first instance to show; a --hidden (autostart) second
+            // launch must never pop the window up (Gemini fix-8).
+            if mode.second_instance_shows() || smoke {
+                diag::log_line("START", "second-instance action=signal-show");
+                if let Ok(ev) = CreateEventW(None, false, false, PCWSTR(event_name.as_ptr())) {
+                    let _ = SetEvent(ev);
+                    let _ = CloseHandle(ev);
+                }
+            } else {
+                diag::log_line("START", "second-instance mode=hidden-tray action=stay-hidden");
             }
             return;
         }
@@ -312,7 +348,19 @@ pub fn run() {
 
     indexer::start(shared.clone());
     add_tray(hwnd);
-    show_window(hwnd);
+    if start_visible {
+        let reason = if smoke && !mode.start_visible() {
+            "smoke"
+        } else if mode == LaunchMode::ForceShow {
+            "force-show"
+        } else {
+            "manual"
+        };
+        show_window(hwnd, reason);
+    } else {
+        // Autostart: SW_HIDE once, tray + hotkey only until summoned.
+        hide_window(hwnd, "autostart-hidden");
+    }
 
     // optional initial query (screenshot/smoke verification)
     if let Ok(q) = std::env::var("SPOTLIGHT_QUERY") {
@@ -417,7 +465,7 @@ fn create_window() -> HWND {
                 query: String::new(),
                 rows: Vec::new(),
                 sel: 0,
-                visible: false,
+                gate: VisibilityGate::new(false),
                 shown_tick: 0,
                 hotkey_label: "Alt+Space".to_string(),
                 search_ms: None,
@@ -564,50 +612,72 @@ fn reset_caret_blink(hwnd: HWND) {
     }
 }
 
-fn show_window(hwnd: HWND) {
-    if let Some(shared) = SHARED.get() {
-        shared.window_visible.store(true, std::sync::atomic::Ordering::SeqCst);
-        let shared = shared.clone();
-        std::thread::spawn(move || indexer::flush_pending_deltas(&shared, true));
-    }
-    UI.with(|ui| {
-        if let Some(s) = ui.borrow_mut().as_mut() {
-            s.visible = true;
-            s.shown_tick = tick_ms();
-            s.query.clear();
-            s.rows.clear();
-            s.sel = 0;
-            s.search_ms = None;
-            s.input.on_activate(true);
-            s.input.on_set_focus();
+/// Single visibility gate (Gemini fix-8): every show/hide path goes
+/// through here with a reason, logged as [SHOW]/[HIDE] reason=...
+/// Index publish / resume / display changes never call this.
+fn set_visible(hwnd: HWND, visible: bool, reason: &str) {
+    if visible {
+        diag::log_line("SHOW", &format!("reason={reason}"));
+        if let Some(shared) = SHARED.get() {
+            shared.window_visible.store(true, std::sync::atomic::Ordering::SeqCst);
+            let shared = shared.clone();
+            std::thread::spawn(move || indexer::flush_pending_deltas(&shared, true));
         }
-    });
-    layout(hwnd, true);
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
-        let _ = SetForegroundWindow(hwnd);
-        let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(hwnd);
-        let _ = InvalidateRect(hwnd, None, true);
+        UI.with(|ui| {
+            if let Some(s) = ui.borrow_mut().as_mut() {
+                s.gate.set(true);
+                s.shown_tick = tick_ms();
+                s.query.clear();
+                s.rows.clear();
+                s.sel = 0;
+                s.search_ms = None;
+                s.input.on_activate(true);
+                s.input.on_set_focus();
+            }
+        });
+        layout(hwnd, true);
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(hwnd);
+            let _ = InvalidateRect(hwnd, None, true);
+        }
+        reset_caret_blink(hwnd);
+        // Show/focus apps diff refresh (Gemini fix-3, throttled in STA).
+        crate::apps_win::request_refresh();
+    } else {
+        let was_visible = UI.with(|ui| {
+            ui.borrow_mut()
+                .as_mut()
+                .map(|s| {
+                    let was = s.gate.visible;
+                    s.gate.set(false);
+                    s.input.on_activate(false);
+                    was
+                })
+                .unwrap_or(false)
+        });
+        // Log real transitions plus the initial autostart hide;
+        // redundant hides (focus loss after Esc) stay silent.
+        if was_visible || reason == "autostart-hidden" {
+            diag::log_line("HIDE", &format!("reason={reason}"));
+        }
+        if let Some(shared) = SHARED.get() {
+            shared.window_visible.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        unsafe {
+            let _ = KillTimer(hwnd, TIMER_CARET);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
     }
-    reset_caret_blink(hwnd);
-    // Show/focus apps diff refresh (Gemini fix-3, throttled in STA).
-    crate::apps_win::request_refresh();
 }
 
-fn hide_window(hwnd: HWND) {
-    if let Some(shared) = SHARED.get() {
-        shared.window_visible.store(false, std::sync::atomic::Ordering::SeqCst);
-    }
-    UI.with(|ui| {
-        if let Some(s) = ui.borrow_mut().as_mut() {
-            s.visible = false;
-            s.input.on_activate(false);
-        }
-    });
-    unsafe {
-        let _ = KillTimer(hwnd, TIMER_CARET);
-        let _ = ShowWindow(hwnd, SW_HIDE);
-    }
+fn show_window(hwnd: HWND, reason: &str) {
+    set_visible(hwnd, true, reason);
+}
+
+fn hide_window(hwnd: HWND, reason: &str) {
+    set_visible(hwnd, false, reason);
 }
 
 /// Typing/backspace/paste: caret solid + blink phase reset.
@@ -620,13 +690,9 @@ fn note_typing(hwnd: HWND) {
     reset_caret_blink(hwnd);
 }
 
-fn toggle_window(hwnd: HWND) {
-    let visible = UI.with(|ui| ui.borrow().as_ref().map(|s| s.visible).unwrap_or(false));
-    if visible {
-        hide_window(hwnd);
-    } else {
-        show_window(hwnd);
-    }
+fn toggle_window(hwnd: HWND, reason: &str) {
+    let visible = UI.with(|ui| ui.borrow().as_ref().map(|s| s.gate.visible).unwrap_or(false));
+    set_visible(hwnd, !visible, reason);
 }
 
 fn tick_ms() -> u64 {
@@ -763,7 +829,7 @@ fn open_row(hwnd: HWND, ctrl: bool) {
             .and_then(|s| s.rows.get(s.sel).cloned())
     });
     let Some(row) = row else { return };
-    hide_window(hwnd);
+    hide_window(hwnd, "open-result");
     // Gemini fix-3 launch: aumid/UWP via shell:AppsFolder\<aumid>
     // (SEE_MASK_FLAG_NO_UI), Win32 via real path, Ctrl+Enter reveals
     // real path or opens AppsFolder for pure UWP — never silent fail.
@@ -1265,7 +1331,7 @@ fn set_autostart(enable: bool) {
     unsafe {
         if enable {
             if let Ok(exe) = std::env::current_exe() {
-                let value = wide(&format!("\"{}\"", exe.display()));
+                let value = wide(&format!("\"{}\" --hidden", exe.display()));
                 let bytes: &[u8] = std::slice::from_raw_parts(
                     value.as_ptr() as *const u8,
                     value.len() * 2,
@@ -1316,12 +1382,18 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        m if m != 0 && m == TASKBAR_CREATED.load(Ordering::SeqCst) => {
+            // Explorer restarted: tray icon only, window stays as-is.
+            diag::log_line("START", "explorer-restart tray-readded");
+            add_tray(hwnd);
+            LRESULT(0)
+        }
         WM_HOTKEY => {
-            toggle_window(hwnd);
+            toggle_window(hwnd, "hotkey");
             LRESULT(0)
         }
         WM_APP_SHOW => {
-            show_window(hwnd);
+            show_window(hwnd, "second-instance");
             LRESULT(0)
         }
         WM_APP_SEARCH_DONE => {
@@ -1350,7 +1422,7 @@ unsafe extern "system" fn wnd_proc(
             // gated on generation + visibility (fix-6 A; the icon
             // itself was cached unconditionally in the worker).
             let visible = UI.with(|ui| {
-                ui.borrow().as_ref().map(|s| s.visible).unwrap_or(false)
+                ui.borrow().as_ref().map(|s| s.gate.visible).unwrap_or(false)
             });
             if icon_invalidate_allowed(
                 wparam.0 as u64,
@@ -1389,7 +1461,7 @@ unsafe extern "system" fn wnd_proc(
                     Some(s) => {
                         let changed = s.published_generation != generation;
                         s.published_generation = generation;
-                        (changed, !s.query.trim().is_empty(), s.visible)
+                        (changed, !s.query.trim().is_empty(), s.gate.visible)
                     }
                     None => (false, false, false),
                 }
@@ -1408,13 +1480,13 @@ unsafe extern "system" fn wnd_proc(
             if event == WM_RBUTTONUP {
                 tray_menu(hwnd);
             } else if event == WM_LBUTTONDBLCLK {
-                show_window(hwnd);
+                show_window(hwnd, "tray");
             }
             LRESULT(0)
         }
         WM_COMMAND => {
             match wparam.0 & 0xFFFF {
-                1 => show_window(hwnd),
+                1 => show_window(hwnd, "tray-menu"),
                 2 => {
                     if let Some(shared) = SHARED.get() {
                         indexer::rescan(shared);
@@ -1450,7 +1522,7 @@ unsafe extern "system" fn wnd_proc(
                     ui.borrow().as_ref().map(|s| s.shown_tick).unwrap_or(0)
                 });
                 if tick_ms().saturating_sub(shown) > 300 {
-                    hide_window(hwnd);
+                    hide_window(hwnd, "focus-loss");
                 }
             }
             LRESULT(0)
@@ -1509,7 +1581,7 @@ unsafe extern "system" fn wnd_proc(
             let vk = wparam.0 as u16;
             let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
             match vk {
-                x if x == VK_ESCAPE.0 => hide_window(hwnd),
+                x if x == VK_ESCAPE.0 => hide_window(hwnd, "esc"),
                 x if x == VK_RETURN.0 => open_row(hwnd, ctrl),
                 x if x == VK_DOWN.0 => {
                     UI.with(|ui| {

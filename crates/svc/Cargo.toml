@@ -1,6 +1,6 @@
 [package]
 name = "spotlight-svc"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2021"
 description = "Optional LocalSystem service: NTFS USN enum + journal deltas over named pipe (Gemini architecture A/B)"
 license = "MIT"

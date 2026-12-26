@@ -1,4 +1,4 @@
-; SpotlightRS Setup 0.1.7 (working codename — Rashed picks final name later)
+; SpotlightRS Setup 0.1.8 (working codename — Rashed picks final name later)
 ; ONE file for Rashed: this Setup. Inside it: spotlight.exe (UI, normal
 ; user) + spotlight-svc.exe (LocalSystem index service, internal only —
 ; he never launches it). Install-time root/admin control per Rashed's
@@ -6,15 +6,15 @@
 ; Upgrade-safe: stops old service + closes old UI before replacing files,
 ; restarts service + launches UI after.
 Unicode True
-Name "SpotlightRS 0.1.7"
+Name "SpotlightRS 0.1.8"
 OutFile "dist\SpotlightRS-Setup.exe"
 InstallDir "$PROGRAMFILES64\SpotlightRS"
 InstallDirRegKey HKLM "Software\SpotlightRS" "InstallDir"
 RequestExecutionLevel admin
 SetCompressor /SOLID lzma
-VIProductVersion "0.1.7.0"
+VIProductVersion "0.1.8.0"
 VIAddVersionKey "ProductName" "SpotlightRS"
-VIAddVersionKey "FileVersion" "0.1.7"
+VIAddVersionKey "FileVersion" "0.1.8"
 VIAddVersionKey "FileDescription" "SpotlightRS Setup (codename)"
 VIAddVersionKey "LegalCopyright" "SpotlightRS"
 
@@ -25,7 +25,7 @@ VIAddVersionKey "LegalCopyright" "SpotlightRS"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
-!define MUI_FINISHPAGE_TEXT "SpotlightRS 0.1.7 installed. Press Alt+Space anywhere and type a file name — image, video, folder, document, app, any file. First index may take a little time; the footer shows the file count when ready. If anything looks wrong, the diagnostic log is at C:\ProgramData\SpotlightRS\logs\spotlight-diag.log"
+!define MUI_FINISHPAGE_TEXT "SpotlightRS 0.1.8 installed. Press Alt+Space anywhere and type a file name — image, video, folder, document, app, any file. At Windows logon it starts hidden in the tray; press Alt+Space to search. First index may take a little time; the footer shows the file count when ready. If anything looks wrong, the diagnostic log is at C:\ProgramData\SpotlightRS\logs\spotlight-diag.log"
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
@@ -51,8 +51,10 @@ Section "SpotlightRS" SecMain
   nsExec::ExecToLog 'icacls "$R0\SpotlightRS" /grant "*S-1-5-32-545:(OI)(CI)M" /T /C'
   ; Install + start LocalSystem service (root control lives here only)
   nsExec::ExecToLog '"$INSTDIR\spotlight-svc.exe" --install'
-  ; UI autostart for the installing user (normal-user process at logon)
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "SpotlightRS" '"$INSTDIR\spotlight.exe"'
+  ; UI autostart for the installing user (normal-user process at logon).
+  ; --hidden: starts in tray only, search box stays closed until
+  ; Alt+Space (Gemini fix-8). Upgrade rewrites this value too.
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "SpotlightRS" '"$INSTDIR\spotlight.exe" --hidden'
   WriteRegStr HKLM "Software\SpotlightRS" "InstallDir" "$INSTDIR"
   ; ONE Start Menu entry (uninstall lives in Settings > Apps)
   CreateDirectory "$SMPROGRAMS\SpotlightRS"
@@ -63,11 +65,12 @@ Section "SpotlightRS" SecMain
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\SpotlightRS" "DisplayName" "SpotlightRS"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\SpotlightRS" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\SpotlightRS" "DisplayIcon" "$INSTDIR\spotlight.exe,0"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\SpotlightRS" "DisplayVersion" "0.1.7"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\SpotlightRS" "DisplayVersion" "0.1.8"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\SpotlightRS" "Publisher" "SpotlightRS"
   WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\SpotlightRS" "NoModify" 1
   WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\SpotlightRS" "NoRepair" 1
-  ; Launch UI now as normal user via explorer (not elevated like installer)
+  ; Launch UI now as normal user via explorer (not elevated like
+  ; installer). No --hidden here: post-install show is the proof it works.
   Exec 'explorer.exe "$INSTDIR\spotlight.exe"'
 SectionEnd
 

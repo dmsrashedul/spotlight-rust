@@ -1,6 +1,6 @@
 [package]
 name = "spotlight-app"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2021"
 description = "Spotlight-like instant file search for Windows, pure Rust native Win32 (Gemini architecture)"
 license = "MIT"

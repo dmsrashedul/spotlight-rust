@@ -25,6 +25,9 @@ run it. One file, nothing else to launch.
 
 - **Alt+Space** global hotkey, borderless modern popup, tray icon,
   Per-Monitor V2 DPI, blinking caret with visible focus state.
+  At Windows logon it starts **hidden in the tray** (`--hidden`
+  autostart); the search box only appears when you press Alt+Space,
+  click the tray icon, or launch it manually.
 - **Any file**: images, videos, folders, documents, extensionless files —
   everything on every fixed drive is indexed, nothing filtered by type.
 - **Applications first**: installed apps from the Windows AppsFolder

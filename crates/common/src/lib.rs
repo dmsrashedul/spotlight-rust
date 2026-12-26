@@ -2170,6 +2170,81 @@ pub fn caret_height_logical(font_logical_px: i32) -> i32 {
     (font_logical_px + 2).clamp(27, 30)
 }
 
+// ---- Launch mode + visibility gate (Gemini fix-8 autostart) ------------
+
+/// How this process was launched. Windows logon autostart must start
+/// hidden in the tray (Spotlight behaviour); a manual launch shows the
+/// search box immediately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchMode {
+    /// No flag: user launched it (Start Menu / installer / double-click).
+    ManualShow,
+    /// `--hidden` / `--tray`: logon autostart, tray only.
+    HiddenTray,
+    /// `--show`: explicitly force the window visible.
+    ForceShow,
+}
+
+impl LaunchMode {
+    pub fn start_visible(self) -> bool {
+        !matches!(self, LaunchMode::HiddenTray)
+    }
+    /// A second instance launched with `--hidden` must not pop the
+    /// window up (e.g. autostart racing a manual launch); a manual or
+    /// `--show` second launch signals the first instance to show.
+    pub fn second_instance_shows(self) -> bool {
+        self.start_visible()
+    }
+    pub fn tag(self) -> &'static str {
+        match self {
+            LaunchMode::ManualShow => "manual",
+            LaunchMode::HiddenTray => "hidden-tray",
+            LaunchMode::ForceShow => "force-show",
+        }
+    }
+}
+
+/// Parse launch flags (args without argv[0]). Last recognised flag wins,
+/// so `--hidden --show` shows and `--show --hidden` stays hidden.
+/// Unknown args are ignored (never break autostart on a stray flag).
+pub fn parse_launch_mode<'a, I>(args: I) -> LaunchMode
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut mode = LaunchMode::ManualShow;
+    for arg in args {
+        match arg.to_ascii_lowercase().as_str() {
+            "--hidden" | "--tray" | "/hidden" | "/tray" => mode = LaunchMode::HiddenTray,
+            "--show" | "/show" => mode = LaunchMode::ForceShow,
+            _ => {}
+        }
+    }
+    mode
+}
+
+/// Single visibility state gate: every show/hide path goes through here
+/// so the window can never be shown by a side effect (index publish,
+/// resume, display change). Returns whether the state changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VisibilityGate {
+    pub visible: bool,
+}
+
+impl VisibilityGate {
+    pub fn new(start_visible: bool) -> Self {
+        VisibilityGate { visible: start_visible }
+    }
+    pub fn set(&mut self, visible: bool) -> bool {
+        let changed = self.visible != visible;
+        self.visible = visible;
+        changed
+    }
+    pub fn toggle(&mut self) -> bool {
+        self.visible = !self.visible;
+        self.visible
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2580,6 +2655,43 @@ mod tests {
         assert_eq!(scroll, 302);
         assert_eq!(x, 56 + 600 - 2); // end+caret pinned inside input rect
         assert_eq!(caret_height_logical(26), 28);
+    }
+
+    #[test]
+    fn launch_mode_autostart_hidden_manual_shows() {
+        // Gemini fix-8: logon autostart (--hidden/--tray) starts in tray,
+        // manual launch and --show show the window.
+        assert_eq!(parse_launch_mode([] as [&str; 0]), LaunchMode::ManualShow);
+        assert!(parse_launch_mode([] as [&str; 0]).start_visible());
+        assert_eq!(parse_launch_mode(["--hidden"]), LaunchMode::HiddenTray);
+        assert_eq!(parse_launch_mode(["--tray"]), LaunchMode::HiddenTray);
+        assert_eq!(parse_launch_mode(["/hidden"]), LaunchMode::HiddenTray);
+        assert_eq!(parse_launch_mode(["--HIDDEN"]), LaunchMode::HiddenTray);
+        assert!(!parse_launch_mode(["--hidden"]).start_visible());
+        assert_eq!(parse_launch_mode(["--show"]), LaunchMode::ForceShow);
+        assert!(parse_launch_mode(["--show"]).start_visible());
+        // last recognised flag wins; unknown args ignored
+        assert_eq!(parse_launch_mode(["--hidden", "--show"]), LaunchMode::ForceShow);
+        assert_eq!(parse_launch_mode(["--show", "--hidden"]), LaunchMode::HiddenTray);
+        assert_eq!(parse_launch_mode(["--whatever"]), LaunchMode::ManualShow);
+        // second instance: hidden launch never pops the window up
+        assert!(!LaunchMode::HiddenTray.second_instance_shows());
+        assert!(LaunchMode::ManualShow.second_instance_shows());
+        assert!(LaunchMode::ForceShow.second_instance_shows());
+    }
+
+    #[test]
+    fn visibility_gate_transitions() {
+        let mut gate = VisibilityGate::new(false); // autostart: hidden
+        assert!(!gate.visible);
+        assert!(!gate.set(false)); // publish/resume re-hide: no change
+        assert!(gate.set(true)); // hotkey show
+        assert!(!gate.set(true)); // second-instance show: already visible
+        assert!(!gate.toggle()); // hotkey toggle hides
+        assert!(gate.toggle()); // and shows again
+        let mut manual = VisibilityGate::new(true);
+        assert!(manual.visible);
+        assert!(manual.set(false)); // Esc / focus loss
     }
 
     #[test]
